@@ -28,8 +28,7 @@ test("parses bare query, token suffixes, and limits", () => {
   for (const input of ["-h", "--help"]) {
     const parsed = parseGoalCommand(input);
     assert.equal(parsed.kind, "invalid", input);
-    assert.match((parsed as { message: string }).message, /Unknown \/goal option: -/, input);
-    assert.match((parsed as { message: string }).message, /Run \/goal help/, input);
+    assert.match((parsed as { message: string }).message, /^-\S+ is not a \/goal option\. Run \/goal help\.$/, input);
   }
 });
 
@@ -40,7 +39,7 @@ test("malformed command arguments warn without creating, editing, or starting a 
     const before = h.snapshot();
     const message = await h.command.handler(input, { ui: { notify: (...args: any[]) => notifications.push(args) } });
     assert.match(message, /Invalid.*Usage: \/goal/);
-    assert.match(message, /Run \/goal help for every command/, input);
+    assert.match(message, /Run \/goal help\.$/, input);
     assert.equal(notifications[0][1], "warning");
     assert.equal(h.calls.length, 0);
     assert.equal(h.sent.length, 0);
