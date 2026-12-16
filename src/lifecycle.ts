@@ -1,5 +1,5 @@
 import { budgetLimitPrompt, continuationLimitPrompt } from "./prompts.ts";
-import { limitReason } from "./goal.ts";
+import { limitReason, type Goal } from "./goal.ts";
 import type { Message } from "./accounting.ts";
 import type { GoalSnapshot, CommitResult } from "./goal-commit.ts";
 import type { Intent } from "./goal.ts";
@@ -17,6 +17,18 @@ export type LifecycleDeps = {
   rebuild(): void;
 };
 
+export const MAX_EMPTY_CONTINUATION_TURNS = 3;
+
+function assistantHasActivity(message: { content?: unknown }): boolean {
+  if (!Array.isArray(message.content)) return true;
+  return message.content.some((block: any) => {
+    if (!block || typeof block !== "object") return false;
+    if (block.type === "text") return typeof block.text === "string" && block.text.trim().length > 0;
+    if (block.type === "thinking") return typeof block.thinking === "string" && block.thinking.trim().length > 0;
+    return true;
+  });
+}
+
 export type PiEvents = { on(name: string, handler: (event: any, ctx: any) => unknown): void };
 export function registerLifecycle(pi: PiEvents, deps: LifecycleDeps): void {
   async function commitWithRetry(intent: Intent, attempts = 3, expectedGoalId?: string): Promise<boolean> {
@@ -31,14 +43,42 @@ export function registerLifecycle(pi: PiEvents, deps: LifecycleDeps): void {
   }
   let pendingRebuild = false;
   const bootstrap = () => deps.rebuild();
-  // The wall clock follows every committed goal change immediately, including
-  // command/tool transitions that fire no lifecycle events (pause/resume gaps
-  // must never accrue). Event handlers below sync it for the rest.
-  deps.goalCommit.subscribe?.(snapshot => deps.clock.sync(snapshot?.goal ?? null));
-  const syncClock = () => deps.clock.sync(deps.goalCommit.current()?.goal ?? null);
-  // Budget-limit steering is sent once per goal instance; reset on null branch or a new goal id.
+  // Limit steering is sent once per budget_limited stretch; reset on null branch,
+  // a new goal id, or when the goal returns to active (e.g. /goal resume).
   let steeredGoalId: string | null = null;
   let steered = false;
+  // Codex #44320 / #52640: auto-block after three consecutive automatic
+  // continuation turns that produce no activity (empty final reply or interrupt).
+  let emptyTurnGoalId: string | null = null;
+  let consecutiveEmptyTurns = 0;
+  let automaticTurnGoalId: string | null = null;
+  let turnHasActivity = false;
+  let turnEmptyFinal = false;
+  let turnInterrupted = false;
+  const resetEmptyTracking = () => {
+    emptyTurnGoalId = null;
+    consecutiveEmptyTurns = 0;
+    automaticTurnGoalId = null;
+    turnHasActivity = false;
+    turnEmptyFinal = false;
+    turnInterrupted = false;
+  };
+  const syncGoal = (goal: Goal | null) => {
+    deps.clock.sync(goal);
+    if (!goal || goal.id !== steeredGoalId || goal.status === "active") {
+      steeredGoalId = goal?.id ?? null;
+      steered = false;
+    }
+    if (!goal || goal.id !== emptyTurnGoalId || goal.status !== "active") {
+      emptyTurnGoalId = goal?.id ?? null;
+      consecutiveEmptyTurns = 0;
+    }
+  };
+  // The wall clock and steer latch follow every committed goal change immediately,
+  // including command/tool transitions that fire no lifecycle events (pause/resume
+  // gaps must never accrue, and resume re-arms limit steering).
+  deps.goalCommit.subscribe?.(snapshot => syncGoal(snapshot?.goal ?? null));
+  const syncClock = () => syncGoal(deps.goalCommit.current()?.goal ?? null);
   // Stop reason of the most recent assistant turn; gates continuation on normal completion.
   let lastAssistantStop: string | undefined;
   let epoch = 0;
@@ -95,6 +135,10 @@ export function registerLifecycle(pi: PiEvents, deps: LifecycleDeps): void {
   pi.on("agent_start", (_event: unknown, ctx: any) => {
     epoch += 1;
     lastAssistantStop = undefined;
+    automaticTurnGoalId = null;
+    turnHasActivity = false;
+    turnEmptyFinal = false;
+    turnInterrupted = false;
     // Retain the signal: ctx.signal becomes undefined once the run is idle.
     runSignal = ctx.signal;
     syncClock();
@@ -104,6 +148,7 @@ export function registerLifecycle(pi: PiEvents, deps: LifecycleDeps): void {
 
   pi.on("session_start", async (_event: SessionStartEvent, ctx: any) => {
     invalidate();
+    resetEmptyTracking();
     inputPending = false;
     accountingGoalId = null;
     startGoalId = null;
@@ -114,6 +159,7 @@ export function registerLifecycle(pi: PiEvents, deps: LifecycleDeps): void {
 
   pi.on("session_before_tree", async (_event: any, ctx: any) => {
     invalidate();
+    resetEmptyTracking();
     inputPending = false;
     accountingGoalId = null;
     startGoalId = null;
@@ -130,7 +176,19 @@ export function registerLifecycle(pi: PiEvents, deps: LifecycleDeps): void {
     syncClock();
     const m = event.message;
     if (m.role !== "assistant" && m.role !== "toolResult") return;
-    if (m.role === "assistant") lastAssistantStop = m.stopReason;
+    if (m.role === "toolResult") {
+      turnHasActivity = true;
+      consecutiveEmptyTurns = 0;
+    } else {
+      lastAssistantStop = m.stopReason;
+      if (m.stopReason === "aborted") turnInterrupted = true;
+      if (assistantHasActivity(m)) {
+        turnHasActivity = true;
+        consecutiveEmptyTurns = 0;
+      } else if (m.stopReason === "stop" || m.stopReason === "length") {
+        turnEmptyFinal = true;
+      }
+    }
     // A create_goal tool can establish ownership after agent_start.
     const eligible = eligibleGoalId();
     if (!accountingGoalId && (!startGoalId || startGoalId === eligible)) accountingGoalId = eligible;
@@ -161,7 +219,30 @@ export function registerLifecycle(pi: PiEvents, deps: LifecycleDeps): void {
     if (!await flushUsage()) return; // No automatic work while usage persistence is unresolved.
     accountingGoalId = null;
     const snapshot = deps.goalCommit.current();
+    const autoGoalId = automaticTurnGoalId;
+    const hasActivity = turnHasActivity;
+    const emptyFinal = turnEmptyFinal;
+    const interrupted = Boolean(event?.aborted) || turnInterrupted;
+    automaticTurnGoalId = null;
+    turnHasActivity = false;
+    turnEmptyFinal = false;
+    turnInterrupted = false;
     if (!snapshot) { steeredGoalId = null; steered = false; return; }
+    if (autoGoalId && autoGoalId === snapshot.goal.id && snapshot.goal.status === "active") {
+      if (!hasActivity && (emptyFinal || interrupted)) {
+        if (emptyTurnGoalId !== snapshot.goal.id) { emptyTurnGoalId = snapshot.goal.id; consecutiveEmptyTurns = 0; }
+        consecutiveEmptyTurns += 1;
+        if (consecutiveEmptyTurns >= MAX_EMPTY_CONTINUATION_TURNS) {
+          consecutiveEmptyTurns = 0;
+          const blocked = await commitWithRetry({ type: "transition", to: "blocked", by: "system" }, 3, snapshot.goal.id);
+          if (blocked) ctx.ui?.notify?.(`Goal blocked after ${MAX_EMPTY_CONTINUATION_TURNS} empty automatic continuation turns.`, "warning");
+          lastAssistantStop = undefined;
+          return;
+        }
+      } else {
+        consecutiveEmptyTurns = 0;
+      }
+    }
     const settledEpoch = epoch;
     const settledSignal = runSignal;
     // The event owns the settled outcome; the retained signal also catches
@@ -193,13 +274,19 @@ export function registerLifecycle(pi: PiEvents, deps: LifecycleDeps): void {
     await deps.continuation.onSettled(canSend);
   });
   pi.on("message_start", async (event: MessageStartEvent, ctx: any) => {
-    if (event.message.role === "user") {
+    const m = event.message as { role?: unknown; customType?: unknown; details?: unknown };
+    if (m.role === "user") {
+      automaticTurnGoalId = null;
+      consecutiveEmptyTurns = 0;
       inputPending = false;
       invalidate();
       syncClock();
       startGoalId = deps.goalCommit.current()?.goal.id ?? null;
       accountingGoalId = eligibleGoalId();
       await flushUsage(); // Journal active idle time accrued between runs.
+    } else if (m.role === "custom" && m.customType === "pi-goal-next/continuation") {
+      const goalId = (m.details as { goalId?: unknown } | undefined)?.goalId;
+      if (typeof goalId === "string") automaticTurnGoalId = goalId;
     }
     await before(ctx);
     await deps.continuation.onMessageStart(event.message);

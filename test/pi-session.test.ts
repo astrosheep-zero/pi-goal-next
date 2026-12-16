@@ -176,3 +176,28 @@ test("real Pi: manual compaction uses Pi's default summary with a paused goal", 
   assert.ok(calls[0][0].messagesToSummarize.some((message: any) => JSON.stringify(message).includes("old schema readable")));
   assert.ok(h.session.sessionManager.getBranch().some((entry: any) => entry.type === "custom" && entry.customType === "pi-goal-next" && entry.data.type === "goal.transition" && entry.data.to === "paused"));
 });
+
+test("real Pi: three consecutive empty automatic continuations auto-block the goal", async (t) => {
+  const h = await harness(t, ["stop", "stop", "stop", "stop"]);
+  const original = h.session.agent.streamFunction;
+  h.session.agent.streamFunction = async (model, context, options) => {
+    const stream = createAssistantMessageEventStream();
+    const message: any = {
+      role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
+      usage: { input: 5, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 5, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop", timestamp: Date.now(),
+    };
+    void context; void options; void original;
+    stream.push({ type: "done", reason: "stop", message });
+    stream.end();
+    return stream;
+  };
+  await h.session.prompt("/goal empty loop");
+  await h.settle();
+  assert.equal(h.continuations().length, 3);
+  const transitions = h.session.sessionManager.getBranch()
+    .filter((e: any) => e.type === "custom" && e.customType === "pi-goal-next" && e.data.type === "goal.transition")
+    .map((e: any) => e.data);
+  assert.ok(transitions.some((tr: any) => tr.to === "blocked" && tr.by === "system"));
+  assert.ok(h.notifications.some(n => n.includes("Goal blocked after 3 empty automatic continuation turns.")));
+});

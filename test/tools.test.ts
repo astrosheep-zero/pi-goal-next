@@ -100,3 +100,47 @@ test("update_goal completes budget-limited goals but refuses paused and blocked 
     assert.equal(goalCommit.current()?.goal.status, status === "budget_limited" ? "complete" : status);
   }
 });
+
+test("update_goal invalid status error lists all allowed statuses", async () => {
+  const { tools } = setup();
+  assert.match(await body(tools[2], { status: "active" }), /complete, blocked, or paused/);
+});
+
+test("goal tools register deferred under the goals namespace and only direct-activate without discovery", async () => {
+  const { tools } = setup();
+  for (const tool of tools) {
+    assert.equal(tool.exposure, "deferred", tool.name);
+    assert.equal(tool.namespace?.name, "goals", tool.name);
+    assert.ok(tool.namespace?.description, tool.name);
+  }
+  assert.equal(tools[0].annotations?.readOnlyHint, true);
+
+  for (const discovery of ["codemode", "tool_search"] as const) {
+    const handlers = new Map<string, () => void>();
+    let active = ["read", discovery];
+    let setCalls = 0;
+    registerGoalTools({
+      registerTool: () => {},
+      on: (name, fn) => { handlers.set(name, fn); },
+      getActiveTools: () => active,
+      getAllTools: () => [{ name: "read" }, { name: discovery }, { name: "get_goal" }, { name: "create_goal" }, { name: "update_goal" }],
+      setActiveTools: (names) => { setCalls++; active = names; },
+    }, { goalCommit: { current: () => null, getRevision: () => 0, commit: async () => ({ kind: "ok", snapshot: null }) } });
+    handlers.get("session_start")?.();
+    assert.equal(setCalls, 0, discovery);
+    assert.deepEqual(active, ["read", discovery], discovery);
+  }
+
+  // Without codemode or tool_search, session_start activates registered goal tools directly.
+  const handlers = new Map<string, () => void>();
+  let active = ["read", "bash"];
+  registerGoalTools({
+    registerTool: () => {},
+    on: (name, fn) => { handlers.set(name, fn); },
+    getActiveTools: () => active,
+    getAllTools: () => [{ name: "read" }, { name: "bash" }, { name: "get_goal" }, { name: "update_goal" }],
+    setActiveTools: (names) => { active = names; },
+  }, { goalCommit: { current: () => null, getRevision: () => 0, commit: async () => ({ kind: "ok", snapshot: null }) } });
+  handlers.get("session_start")?.();
+  assert.deepEqual(active, ["read", "bash", "get_goal", "update_goal"]);
+});

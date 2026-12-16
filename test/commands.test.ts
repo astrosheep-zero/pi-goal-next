@@ -16,17 +16,16 @@ function setup(snapshot: GoalSnapshot | null = { goal, revision: 4 }) {
   return { command, calls, sent, kicks: () => kicks, snapshot: () => snapshot };
 }
 
-test("parses bare query, token suffixes, and limits", () => {
+test("parses bare query, token suffixes, and limits; rejects all --flag options", () => {
   assert.deepEqual(parseGoalCommand(""), { kind: "show" });
-  assert.deepEqual(parseGoalCommand("--tokens 2K ship it"), { kind: "create", objective: "ship it", tokenBudget: 2000 });
-  assert.deepEqual(parseGoalCommand("--tokens 3m ship it"), { kind: "create", objective: "ship it", tokenBudget: 3000000 });
-  assert.deepEqual(parseGoalCommand("--tokens -3k ship it"), { kind: "create", objective: "ship it", tokenBudget: null });
   assert.deepEqual(parseGoalCommand("budget none"), { kind: "budget", tokenBudget: null });
   assert.deepEqual(parseGoalCommand("budget 200k"), { kind: "budget", tokenBudget: 200000 });
+  assert.deepEqual(parseGoalCommand("budget 3m"), { kind: "budget", tokenBudget: 3000000 });
+  assert.deepEqual(parseGoalCommand("budget -3k"), { kind: "budget", tokenBudget: null });
   assert.deepEqual(parseGoalCommand("turns 12"), { kind: "turns", value: 12 });
   for (const input of ["help", "HELP", " help "]) assert.deepEqual(parseGoalCommand(input), { kind: "help" }, input);
   for (const input of ["-h", "--help", "?", "usage"]) assert.notEqual(parseGoalCommand(input).kind, "help", input);
-  for (const input of ["-h", "--help"]) {
+  for (const input of ["-h", "--help", "--tokens 200k ship it"]) {
     const parsed = parseGoalCommand(input);
     assert.equal(parsed.kind, "invalid", input);
     assert.match((parsed as { message: string }).message, /^-\S+ is not a \/goal option\. Run \/goal help\.$/, input);
@@ -34,7 +33,7 @@ test("parses bare query, token suffixes, and limits", () => {
 });
 
 test("malformed command arguments warn without creating, editing, or starting a goal", async () => {
-  for (const input of ["budget nope", "turns -1", "resume?", "edit", "--tokens 999999999999999999999 work"]) {
+  for (const input of ["budget nope", "turns -1", "resume?", "edit"]) {
     const h = setup();
     const notifications: any[] = [];
     const before = h.snapshot();
@@ -48,7 +47,7 @@ test("malformed command arguments warn without creating, editing, or starting a 
     assert.deepEqual(h.snapshot(), before);
   }
   const empty = setup(null);
-  assert.match(await empty.command.handler("--tokens nope work"), /Invalid.*Usage/);
+  assert.match(await empty.command.handler("--tokens 200k work"), /--tokens is not a \/goal option\. Run \/goal help\./);
   assert.equal(empty.snapshot(), null);
   assert.equal(empty.kicks(), 0);
 });
@@ -59,10 +58,11 @@ test("help lists the whole command surface without mutating or creating a goal",
     const notifications: any[] = [];
     const before = h.snapshot();
     const message = await h.command.handler(input, { ui: { notify: (...args: any[]) => notifications.push(args) } });
-    for (const usage of ["/goal <objective>", "/goal --tokens 200k <obj>", "/goal edit <objective>", "/goal budget <N|none>",
+    for (const usage of ["/goal <objective>", "/goal edit <objective>", "/goal budget <N|none>",
       "/goal turns <N>", "/goal pause | resume", "/goal clear", "/goal help", "cumulative"]) {
       assert.ok(message.includes(usage), `${input}: ${usage}`);
     }
+    assert.ok(!message.includes("--tokens"), input);
     assert.equal(notifications[0][1], "info", input);
     assert.equal(h.calls.length, 0, input);
     assert.equal(h.sent.length, 0, input);
@@ -211,12 +211,12 @@ test("objective updates echo the stored objective as a bounded one-line preview"
   assert.equal(await h.command.handler("edit short new"), "Goal updated.\nshort new");
 });
 
-test("create kicks; bare create with an unfinished goal updates the objective in place (Codex set semantics)", async () => {
+test("create kicks; bare create with an unfinished active goal updates the objective in place and steers", async () => {
   const created = setup(null);
   assert.equal(await created.command.handler("brand new"), "Goal created.\nbrand new");
   assert.equal(created.kicks(), 1);
   assert.equal(created.sent.length, 0);
-  const initial = { ...goal, tokenBudget: 5000, maxContinuations: 7, status: "paused" as const, usage: { ...goal.usage, input: 12, output: 3 } };
+  const initial = { ...goal, tokenBudget: 5000, maxContinuations: 7, status: "active" as const, usage: { ...goal.usage, input: 12, output: 3 } };
   const updated = setup({ goal: initial, revision: 4 });
   assert.equal(await updated.command.handler("revised"), "Goal updated.\nrevised");
   assert.deepEqual(updated.calls[0].intent, { type: "update_objective", objective: "revised" });
@@ -228,13 +228,30 @@ test("create kicks; bare create with an unfinished goal updates the objective in
   assert.deepEqual(updated.sent[0].options, { triggerTurn: true });
 });
 
-test("bare create with --tokens on an unfinished goal also updates the budget", async () => {
-  const initial = { ...goal, tokenBudget: 5000 };
-  const h = setup({ goal: initial, revision: 4 });
-  assert.equal(await h.command.handler("--tokens 200 revised"), "Goal updated.\nrevised");
-  assert.deepEqual(h.calls[0].intent, { type: "update_objective", objective: "revised", tokenBudget: 200 });
-  await h.command.handler("--tokens -1 revised again");
-  assert.equal(h.snapshot()!.goal.tokenBudget, null);
+for (const status of ["paused", "blocked", "budget_limited"] as const) {
+  test(`objective update on ${status} goal preserves status and does not wake the model`, async () => {
+    for (const raw of ["revised", "edit revised"]) {
+      const h = setup({ goal: { ...goal, status, tokenBudget: 5000 }, revision: 4 });
+      assert.equal(await h.command.handler(raw), "Goal updated.\nrevised");
+      assert.equal(h.snapshot()!.goal.objective, "revised");
+      assert.equal(h.snapshot()!.goal.status, status);
+      assert.equal(h.snapshot()!.goal.tokenBudget, 5000);
+      assert.equal(h.sent.length, 0, raw);
+      assert.equal(h.kicks(), 0, raw);
+    }
+  });
+}
+
+test("edit refuses a completed goal without mutating or waking the model", async () => {
+  const h = setup({ goal: { ...goal, status: "complete" as const }, revision: 4 });
+  const notifications: any[] = [];
+  const message = await h.command.handler("edit revised", { ui: { notify: (...args: any[]) => notifications.push(args) } });
+  assert.match(message, /Cannot edit: goal is complete/);
+  assert.equal(notifications[0][1], "warning");
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.kicks(), 0);
+  assert.equal(h.snapshot()!.goal.objective, "ship");
 });
 
 test("create with a complete goal starts a fresh goal", async () => {

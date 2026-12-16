@@ -13,15 +13,15 @@ type Command =
   | { kind: "budget"; tokenBudget: number | null }
   | { kind: "turns"; value: number }
   | { kind: "edit"; objective: string }
-  | { kind: "create"; objective: string; tokenBudget?: number | null }
+  | { kind: "create"; objective: string }
   | { kind: "invalid"; message: string };
 
-function parseBudget(text: string, minimum = 0): number | null | undefined {
+function parseBudget(text: string): number | null | undefined {
   const match = text.match(/^(-?\d+)([kKmM])?$/);
   if (!match) return undefined;
   const value = Number(match[1]) * (match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2] ? 1_000 : 1);
   if (!Number.isSafeInteger(value)) return undefined;
-  return value < 0 ? null : value >= minimum ? value : undefined;
+  return value < 0 ? null : value;
 }
 
 export function parseGoalCommand(input: string): Command {
@@ -49,13 +49,7 @@ export function parseGoalCommand(input: string): Command {
     return invalid(`/goal ${reserved}${usage[reserved] ?? ""}`);
   }
   if (s.startsWith("-")) {
-    const create = s.match(/^--tokens\s+(\S+)\s+([\s\S]+)$/i);
-    const value = create ? parseBudget(create[1], 1) : undefined;
-    if (create && value !== undefined) return { kind: "create", objective: create[2], tokenBudget: value };
-    // A stray flag is not a malformed --tokens call: name the flag itself, in
-    // plain words, so an alias habit (-h, --help) reads as "no such thing".
-    if (!/^--tokens\b/i.test(s)) return { kind: "invalid", message: `${/^\S+/.exec(s)?.[0] ?? s} is not a /goal option. Run /goal help.` };
-    return invalid("/goal --tokens <tokens[k|M]> <objective>");
+    return { kind: "invalid", message: `${/^\S+/.exec(s)?.[0] ?? s} is not a /goal option. Run /goal help.` };
   }
   return { kind: "create", objective: s };
 }
@@ -67,7 +61,6 @@ const USAGE = [
   "",
   "  /goal                      status, budget, usage, continuations",
   "  /goal <objective>          create a goal, or update this one",
-  "  /goal --tokens 200k <obj>  create with a total budget",
   "  /goal edit <objective>     update the objective",
   "  /goal budget <N|none>      total budget, not additional",
   "  /goal turns <N>            continuation limit (default 32)",
@@ -140,17 +133,18 @@ export function registerGoalCommands(piLike: CommandPiLike, deps: CommandDeps): 
         case "create": {
           // Codex thread/goal/set semantics: preserve the unfinished goal's identity and cumulative usage.
           if (current && current.goal.status !== "complete") {
-            const r = await goalCommit.commit({ type: "update_objective", objective: cmd.objective, ...(cmd.tokenBudget === undefined ? {} : { tokenBudget: cmd.tokenBudget }) }, revision);
-            if (r.kind === "ok" && r.snapshot) deps.send({ customType: "pi-goal-next/objective_updated", content: objectiveUpdatedPrompt(r.snapshot.goal), display: false, details: { goalId: r.snapshot.goal.id } }, { triggerTurn: true });
+            const r = await goalCommit.commit({ type: "update_objective", objective: cmd.objective }, revision);
+            if (r.kind === "ok" && r.snapshot && r.snapshot.goal.status === "active") deps.send({ customType: "pi-goal-next/objective_updated", content: objectiveUpdatedPrompt(r.snapshot.goal), display: false, details: { goalId: r.snapshot.goal.id } }, { triggerTurn: true });
             return withPreview(r, "Goal updated.");
           }
-          const r = await goalCommit.commit({ type: "create", id: newGoalId(), objective: cmd.objective, tokenBudget: cmd.tokenBudget ?? null }, revision);
+          const r = await goalCommit.commit({ type: "create", id: newGoalId(), objective: cmd.objective, tokenBudget: null }, revision);
           if (r.kind === "ok") await deps.kick();
           return withPreview(r, "Goal created.");
         }
         case "edit": {
+          if (current!.goal.status === "complete") return fail("Cannot edit: goal is complete. Start a new goal with /goal <objective>.");
           const r = await goalCommit.commit({ type: "update_objective", objective: cmd.objective }, revision);
-          if (r.kind === "ok" && r.snapshot) deps.send({ customType: "pi-goal-next/objective_updated", content: objectiveUpdatedPrompt(r.snapshot.goal), display: false, details: { goalId: r.snapshot.goal.id } }, { triggerTurn: true });
+          if (r.kind === "ok" && r.snapshot && r.snapshot.goal.status === "active") deps.send({ customType: "pi-goal-next/objective_updated", content: objectiveUpdatedPrompt(r.snapshot.goal), display: false, details: { goalId: r.snapshot.goal.id } }, { triggerTurn: true });
           return withPreview(r, "Goal updated.");
         }
         case "clear": return finish(await goalCommit.commit({ type: "clear" }, revision), "Goal cleared.");

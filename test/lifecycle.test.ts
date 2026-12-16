@@ -545,3 +545,90 @@ test("budget-limit steering prompt reports accumulated wall-clock time", async (
   const prompt = h.fake.sentMessages.find((m: any) => m.message.customType === "pi-goal-next/budget_limit");
   assert.match(prompt.message.content, /Time spent pursuing goal: 2 seconds/);
 });
+
+test("limit steering re-arms after /goal resume for subsequent continuation or token limits", async () => {
+  const h = setup();
+  await h.goalCommit.commit({ type: "create", id: "g", objective: "ship", maxContinuations: 1, tokenBudget: 100 }, 0);
+  // First stretch: exhaust continuation limit (1/1).
+  await h.goalCommit.commit({ type: "continuation_sent", generation: 0 }, h.goalCommit.current().revision);
+  await h.fake.emit("agent_start");
+  await h.fake.emit("message_end", { message: { role: "assistant", stopReason: "stop", usage: { input: 10 } } });
+  await h.fake.emit("agent_settled");
+  const steers = () => h.fake.sentMessages.filter((m: any) => m.message.customType === "pi-goal-next/budget_limit");
+  assert.equal(h.goalCommit.current().goal.status, "budget_limited");
+  assert.equal(steers().length, 1);
+  assert.match(steers()[0].message.content, /automatic continuation limit/);
+
+  // User resumes -> goal is active again -> limit steering must re-arm.
+  await h.goalCommit.commit({ type: "transition", to: "active", by: "user", resetContinuations: true }, h.goalCommit.current().revision);
+
+  // Second stretch: exhaust token budget during tool completion.
+  h.fake.setIdle(false);
+  await h.fake.emit("agent_start");
+  await h.fake.emit("message_end", { message: { role: "assistant", stopReason: "toolUse", usage: { input: 90 } } });
+  await h.fake.emit("message_end", { message: { role: "toolResult", toolName: "bash", usage: {} } });
+  assert.equal(h.goalCommit.current().goal.status, "budget_limited");
+  assert.equal(steers().length, 2);
+  assert.match(steers()[1].message.content, /has reached its token budget/);
+  assert.deepEqual(steers()[1].options, { triggerTurn: true, deliverAs: "steer" });
+
+  // Second tool result in the same budget_limited stretch still does not double-steer.
+  await h.fake.emit("message_end", { message: { role: "toolResult", toolName: "read", usage: { input: 1 } } });
+  assert.equal(steers().length, 2);
+});
+
+test("three consecutive empty automatic continuations block the goal; activity or user turns reset the streak", async () => {
+  const h = setup();
+  await h.goalCommit.commit({ type: "create", id: "g", objective: "ship" }, 0);
+  const autoTurn = async (message: any, settledEvent: any = {}) => {
+    await h.fake.emit("agent_start");
+    await h.fake.emit("message_start", { message: { role: "custom", customType: "pi-goal-next/continuation", details: { goalId: "g", generation: 0, seq: 1 } } });
+    if (message) await h.fake.emit("message_end", { message });
+    await h.fake.emit("agent_settled", settledEvent);
+  };
+
+  // Two empty turns do not block yet.
+  await autoTurn({ role: "assistant", stopReason: "stop", content: [] });
+  await autoTurn({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "   " }, { type: "thinking", thinking: "" }] });
+  assert.equal(h.goalCommit.current().goal.status, "active");
+
+  // Non-empty activity resets the streak.
+  await autoTurn({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "making progress" }] });
+  assert.equal(h.goalCommit.current().goal.status, "active");
+
+  // Two empty turns + user turn resets the streak.
+  await autoTurn({ role: "assistant", stopReason: "stop", content: [] });
+  await autoTurn({ role: "assistant", stopReason: "stop", content: [] });
+  await h.fake.emit("agent_start");
+  await h.fake.emit("message_start", { message: { role: "user" } });
+  await h.fake.emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [] } });
+  await h.fake.emit("agent_settled");
+  assert.equal(h.goalCommit.current().goal.status, "active");
+
+  // Three consecutive empty/no-activity automatic turns (including an interrupted turn) block the goal.
+  const sentBefore = h.fake.sentMessages.length;
+  await autoTurn({ role: "assistant", stopReason: "stop", content: [] });
+  await autoTurn(null, { aborted: true });
+  assert.equal(h.goalCommit.current().goal.status, "active");
+  await autoTurn({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "\n" }] });
+  assert.equal(h.goalCommit.current().goal.status, "blocked");
+  // Turn 1 sent a continuation; turn 2 was aborted (0); turn 3 blocked (0).
+  assert.equal(h.fake.sentMessages.length, sentBefore + 1);
+
+  // Resuming starts a fresh empty-turn streak.
+  await h.goalCommit.commit({ type: "transition", to: "active", by: "user", resetContinuations: true }, h.goalCommit.current().revision);
+  await autoTurn({ role: "assistant", stopReason: "stop", content: [] });
+  assert.equal(h.goalCommit.current().goal.status, "active");
+});
+
+test("error automatic continuations do not count toward the empty-turn block limit", async () => {
+  const h = setup();
+  await h.goalCommit.commit({ type: "create", id: "g", objective: "ship" }, 0);
+  for (let i = 0; i < 4; i++) {
+    await h.fake.emit("agent_start");
+    await h.fake.emit("message_start", { message: { role: "custom", customType: "pi-goal-next/continuation", details: { goalId: "g", generation: 0, seq: i + 1 } } });
+    await h.fake.emit("message_end", { message: { role: "assistant", stopReason: "error", content: [] } });
+    await h.fake.emit("agent_settled");
+  }
+  assert.equal(h.goalCommit.current().goal.status, "active");
+});

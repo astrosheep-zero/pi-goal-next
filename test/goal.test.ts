@@ -34,3 +34,9 @@ test("fold replays usage seconds and normalizes a legacy created snapshot", () =
   assert.equal(folded.timeUsedSeconds, 7);
   assert.equal(folded.usage.input, 0);
 });
+
+test("update_objective rejects a completed goal", () => {
+  let g = transition(null, { type: "create", id: "done", objective: "x" })!;
+  g = transition(g, { type: "transition", to: "complete", by: "agent" })!;
+  assert.throws(() => transition(g, { type: "update_objective", objective: "y" }), (error: unknown) => error instanceof GoalError && error.code === "illegal");
+});

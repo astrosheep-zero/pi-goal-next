@@ -21,7 +21,7 @@ export type Entry =
 export type Intent =
   | { type: "create"; id: string; objective: string; tokenBudget?: number | null; maxContinuations?: number }
   | { type: "replace"; id: string; objective: string }
-  | { type: "update_objective"; objective: string; tokenBudget?: number | null }
+  | { type: "update_objective"; objective: string }
   | { type: "transition"; to: Status; by: Actor; userRequest?: string; resetContinuations?: boolean }
   | { type: "clear" }
   | { type: "usage"; input?: number | null; output?: number | null; cacheRead?: number | null; cacheWrite?: number | null; unknownMessages?: number; seconds?: number }
@@ -62,11 +62,11 @@ export function transition(state: Goal | null, intent: Intent): Goal | null {
   if (!state) throw new GoalError("missing", "no goal exists");
   if (intent.type === "clear") return null;
   if (intent.type === "update_objective") {
+    if (state.status === "complete") throw new GoalError("illegal", "cannot edit a completed goal");
     if (typeof intent.objective !== "string" || !intent.objective.trim()) throw new GoalError("invalid", "objective is required");
-    if (intent.tokenBudget !== undefined && intent.tokenBudget !== null && (!Number.isFinite(intent.tokenBudget) || intent.tokenBudget < 0)) throw new GoalError("invalid", "invalid limits");
     // Codex thread/goal/set semantics: update the objective in place, preserving
     // status, limits, and cumulative usage on the same goal id.
-    return { ...state, objective: intent.objective.trim(), ...(intent.tokenBudget !== undefined ? { tokenBudget: intent.tokenBudget } : {}) };
+    return { ...state, objective: intent.objective.trim() };
   }
   if (intent.type === "transition") {
     if (!statuses.includes(intent.to)) throw new GoalError("invalid", "unknown status");

@@ -64,7 +64,8 @@ async function harness(t: any, reasons: string[], toolNames: string[] = []) {
 
 test("real Pi: bare /goal reports exhausted budget through UI without starting inference or changing the journal", async (t) => {
   const h = await harness(t, ["stop", "stop"]);
-  await h.session.prompt("/goal --tokens 10 verify this task");
+  h.beforeResponse(async (call) => { if (call === 1) await h.session.prompt("/goal budget 10"); });
+  await h.session.prompt("/goal verify this task");
   await h.settle();
   const calls = h.calls();
   const branch = h.session.sessionManager.getBranch();
@@ -89,8 +90,13 @@ test("real Pi: bare /goal reports exhausted budget through UI without starting i
 
 test("real Pi: continuation exhaustion sends the correct closure and recovery details with tokens still available", async (t) => {
   const h = await harness(t, ["stop", "stop"]);
-  h.beforeResponse(async (call) => { if (call === 1) await h.session.prompt("/goal turns 1"); });
-  await h.session.prompt("/goal --tokens 1000 verify this task");
+  h.beforeResponse(async (call) => {
+    if (call === 1) {
+      await h.session.prompt("/goal budget 1000");
+      await h.session.prompt("/goal turns 1");
+    }
+  });
+  await h.session.prompt("/goal verify this task");
   await h.settle();
   const closure = h.session.sessionManager.getBranch().find((e: any) => e.type === "custom_message" && e.customType === "pi-goal-next/budget_limit") as any;
   assert.ok(closure);
@@ -105,9 +111,10 @@ test("real Pi: continuation exhaustion sends the correct closure and recovery de
 
 test("real Pi: token exhaustion steers after the tool batch before the closing response, in the same run", async (t) => {
   const h = await harness(t, ["toolUse", "stop"], ["get_goal", "get_goal"]);
+  h.beforeResponse(async (call) => { if (call === 1) await h.session.prompt("/goal budget 10"); });
   let starts = 0;
   h.session.subscribe(event => { if (event.type === "agent_start") starts++; });
-  await h.session.prompt("/goal --tokens 10 verify this task");
+  await h.session.prompt("/goal verify this task");
   await h.settle();
   assert.equal(h.calls(), 2);
   assert.equal(starts, 1);
@@ -134,7 +141,8 @@ test("real Pi: abort after tool completion suppresses budget steering and does n
     if (event.type === "agent_start") starts++;
     if (event.type === "tool_execution_end" && !stopping) stopping = h.session.abort();
   });
-  await h.session.prompt("/goal --tokens 10 verify this task");
+  h.beforeResponse(async (call) => { if (call === 1) await h.session.prompt("/goal budget 10"); });
+  await h.session.prompt("/goal verify this task");
   await h.settle();
   await stopping;
   assert.equal(starts, 1);
@@ -145,7 +153,8 @@ test("real Pi: abort after tool completion suppresses budget steering and does n
 
 test("real Pi: budget crossing before completion tool permits completion; final reply counts and later unrelated input does not", async (t) => {
   const h = await harness(t, ["toolUse", "stop", "stop"], ["update_goal"]);
-  await h.session.prompt("/goal --tokens 10 finish the task");
+  h.beforeResponse(async (call) => { if (call === 1) await h.session.prompt("/goal budget 10"); });
+  await h.session.prompt("/goal finish the task");
   await h.settle();
   // No terminate flag: after update_goal succeeds the model still writes its closing reply.
   assert.equal(h.calls(), 2);
