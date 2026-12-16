@@ -30,17 +30,20 @@ export function registerGoalTools(piLike: PiLike, deps: GoalToolDeps): void {
   });
   piLike.registerTool({
     name: "create_goal", label: "Create goal",
-    description: "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks.\nSet token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.",
+    description: "Create a persistent Pi Goal that can continue across turns. Call this only when explicitly instructed to start a Pi Goal, not merely when given a task to do. Creates a new active goal if none exists or replaces a completed goal; fails if the current goal is unfinished.",
     parameters: Type.Object({
-      objective: Type.String({ description: "Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete." }),
-      token_budget: Type.Optional(Type.Integer({ minimum: 1, description: "Positive token budget for the new goal. Omit unless explicitly requested." }))
+      objective: Type.String({ description: "The concrete outcome the Pi Goal should achieve." }),
+      token_budget: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Integer({ maximum: -1 })], {
+        description: "Total token allowance. A positive integer sets a cap; any negative integer means unlimited. Omit unless explicitly requested; the default is unlimited."
+      }))
     }),
     execute: async (_id: string, params: any) => {
       if (!params || typeof params.objective !== "string" || !params.objective.trim()) return result("Invalid objective: a non-empty objective is required.");
       const current = goalCommit.current();
       if (current && current.goal.status !== "complete") return result("Cannot create goal: an unfinished goal already exists.");
       const revision = current?.revision ?? goalCommit.getRevision();
-      const intent: Intent = { type: "create", id: newGoalId(), objective: params.objective, tokenBudget: params.token_budget ?? null };
+      const budget = params.token_budget ?? -1;
+      const intent: Intent = { type: "create", id: newGoalId(), objective: params.objective, tokenBudget: budget < 0 ? null : budget };
       const r = await goalCommit.commit(intent, revision);
       return result(r.kind === "ok" ? `Goal created.\n${params.objective.replace(/\s+/g, " ").trim()}` : commitMessage(r));
     }

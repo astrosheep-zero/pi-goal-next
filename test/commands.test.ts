@@ -20,6 +20,7 @@ test("parses bare query, token suffixes, and limits", () => {
   assert.deepEqual(parseGoalCommand(""), { kind: "show" });
   assert.deepEqual(parseGoalCommand("--tokens 2K ship it"), { kind: "create", objective: "ship it", tokenBudget: 2000 });
   assert.deepEqual(parseGoalCommand("--tokens 3m ship it"), { kind: "create", objective: "ship it", tokenBudget: 3000000 });
+  assert.deepEqual(parseGoalCommand("--tokens -3k ship it"), { kind: "create", objective: "ship it", tokenBudget: null });
   assert.deepEqual(parseGoalCommand("budget none"), { kind: "budget", tokenBudget: null });
   assert.deepEqual(parseGoalCommand("budget 200k"), { kind: "budget", tokenBudget: 200000 });
   assert.deepEqual(parseGoalCommand("turns 12"), { kind: "turns", value: 12 });
@@ -176,11 +177,18 @@ for (const status of ["paused", "budget_limited", "blocked", "active"] as const)
   });
 }
 
-test("exhausted token budget refuses resume without resetting usage or kicking", async () => {
-  const h = setup({ goal: { ...goal, tokenBudget: 10, usage: { ...goal.usage, input: 10 } }, revision: 4 });
+test("exhausted token budget prevents resume until the cap is removed", async () => {
+  const h = setup({ goal: { ...goal, status: "budget_limited", tokenBudget: 10, usage: { ...goal.usage, input: 10 } }, revision: 4 });
   assert.match(await h.command.handler("resume"), /budget exhausted \(10\/10\)/);
   assert.equal(h.calls.length, 0);
   assert.equal(h.kicks(), 0);
+  await h.command.handler("budget -7");
+  assert.equal(h.snapshot()!.goal.tokenBudget, null);
+  assert.equal(h.snapshot()!.goal.usage.input, 10);
+  assert.equal(h.snapshot()!.goal.status, "budget_limited");
+  await h.command.handler("resume");
+  assert.equal(h.snapshot()!.goal.status, "active");
+  assert.equal(h.kicks(), 1);
 });
 
 test("zero continuation allowance refuses resume explicitly", async () => {
@@ -225,6 +233,8 @@ test("bare create with --tokens on an unfinished goal also updates the budget", 
   const h = setup({ goal: initial, revision: 4 });
   assert.equal(await h.command.handler("--tokens 200 revised"), "Goal updated.\nrevised");
   assert.deepEqual(h.calls[0].intent, { type: "update_objective", objective: "revised", tokenBudget: 200 });
+  await h.command.handler("--tokens -1 revised again");
+  assert.equal(h.snapshot()!.goal.tokenBudget, null);
 });
 
 test("create with a complete goal starts a fresh goal", async () => {

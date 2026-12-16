@@ -13,14 +13,15 @@ type Command =
   | { kind: "budget"; tokenBudget: number | null }
   | { kind: "turns"; value: number }
   | { kind: "edit"; objective: string }
-  | { kind: "create"; objective: string; tokenBudget?: number }
+  | { kind: "create"; objective: string; tokenBudget?: number | null }
   | { kind: "invalid"; message: string };
 
-function parseTokens(text: string, minimum = 0): number | undefined {
-  const match = text.match(/^(\d+)([kKmM])?$/);
+function parseBudget(text: string, minimum = 0): number | null | undefined {
+  const match = text.match(/^(-?\d+)([kKmM])?$/);
   if (!match) return undefined;
   const value = Number(match[1]) * (match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2] ? 1_000 : 1);
-  return Number.isSafeInteger(value) && value >= minimum ? value : undefined;
+  if (!Number.isSafeInteger(value)) return undefined;
+  return value < 0 ? null : value >= minimum ? value : undefined;
 }
 
 export function parseGoalCommand(input: string): Command {
@@ -35,7 +36,7 @@ export function parseGoalCommand(input: string): Command {
   const budget = s.match(/^budget\s+(\S+)$/i);
   if (budget) {
     if (budget[1].toLowerCase() === "none") return { kind: "budget", tokenBudget: null };
-    const value = parseTokens(budget[1]);
+    const value = parseBudget(budget[1]);
     if (value !== undefined) return { kind: "budget", tokenBudget: value };
   }
   const turns = s.match(/^turns\s+(\d+)$/i);
@@ -49,12 +50,12 @@ export function parseGoalCommand(input: string): Command {
   }
   if (s.startsWith("-")) {
     const create = s.match(/^--tokens\s+(\S+)\s+([\s\S]+)$/i);
-    const value = create ? parseTokens(create[1], 1) : undefined;
+    const value = create ? parseBudget(create[1], 1) : undefined;
     if (create && value !== undefined) return { kind: "create", objective: create[2], tokenBudget: value };
     // A stray flag is not a malformed --tokens call: name the flag itself, in
     // plain words, so an alias habit (-h, --help) reads as "no such thing".
     if (!/^--tokens\b/i.test(s)) return { kind: "invalid", message: `${/^\S+/.exec(s)?.[0] ?? s} is not a /goal option. Run /goal help.` };
-    return invalid("/goal --tokens <positive tokens[k|M]> <objective>");
+    return invalid("/goal --tokens <tokens[k|M]> <objective>");
   }
   return { kind: "create", objective: s };
 }
@@ -74,7 +75,7 @@ const USAGE = [
   "  /goal clear                remove the goal",
   "  /goal help                 this list",
   "",
-  "A budget is cumulative. Raise a limit, then /goal resume.",
+  "A budget is cumulative; any negative token budget means unlimited. Raise or remove a limit, then /goal resume.",
 ].join("\n");
 /** A one-line echo of the stored objective, so an update shows what it became. */
 const PREVIEW_MAX = 160;

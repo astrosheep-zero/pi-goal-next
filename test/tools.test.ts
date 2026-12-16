@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import { registerGoalTools } from "../src/tools.ts";
 import { createGoalCommit, type GoalSnapshot } from "../src/goal-commit.ts";
 import type { Entry } from "../src/goal.ts";
@@ -13,16 +14,13 @@ function setup(snapshot: GoalSnapshot | null = { goal, revision: 3 }, response: 
 const invoke = (tool: any, params: any) => tool.execute("call", params);
 const body = async (tool: any, params: any) => (await invoke(tool, params)).content[0].text;
 
-test("registers the Codex tool schemas", () => {
+test("registers the goal tool schemas", () => {
   const { tools } = setup();
   assert.deepEqual(tools.map(t => t.name), ["get_goal", "create_goal", "update_goal"]);
   assert.equal((tools[0].parameters as any).type, "object");
   assert.deepEqual(Object.keys((tools[1].parameters as any).properties), ["objective", "token_budget"]);
-  assert.equal((tools[1].parameters as any).properties.token_budget.minimum, 1);
   assert.deepEqual(Object.keys((tools[2].parameters as any).properties), ["status"]);
   assert.deepEqual(((tools[2].parameters as any).properties.status.anyOf ?? []).map((s: any) => s.const), ["complete", "blocked", "paused"]);
-  assert.equal((tools[1].parameters as any).properties.objective.description, "Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete.");
-  assert.equal((tools[1].parameters as any).properties.token_budget.description, "Positive token budget for the new goal. Omit unless explicitly requested.");
   assert.match((tools[2].parameters as any).properties.status.description, /at least three consecutive goal turns/);
 });
 
@@ -34,6 +32,17 @@ test("get_goal reports remaining budget and time used", async () => {
   assert.equal(out.timeUsedSeconds, 0);
   assert.equal(JSON.parse(await body(setup().tools[0], {})).remainingBudget, null);
   assert.equal(await body(setup(null).tools[0], {}), "No active goal.");
+});
+
+test("create_goal stores negative token budgets as unlimited", async () => {
+  const validate = (tool: any, args: Record<string, unknown>) =>
+    validateToolArguments(tool, { type: "toolCall", id: "call", name: tool.name, arguments: { objective: "ship", ...args } });
+  for (const [args, expected] of [[{}, null], [{ token_budget: -7 }, null], [{ token_budget: 100 }, 100]] as const) {
+    const { tools, calls } = setup(null);
+    assert.equal(await body(tools[1], validate(tools[1], args)), "Goal created.\nship");
+    assert.equal(calls[0].intent.tokenBudget, expected);
+  }
+  assert.throws(() => validate(setup().tools[1], { token_budget: 0 }));
 });
 
 test("create_goal refuses a second unfinished goal", async () => {
