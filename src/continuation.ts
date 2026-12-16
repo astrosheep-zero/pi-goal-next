@@ -49,7 +49,7 @@ export function createContinuation(deps: ContinuationDeps): Continuation {
 
     deps.send({
       customType: "pi-goal-next/continuation",
-      content: deps.buildPrompt(goal),
+      content: deps.buildPrompt(latest.goal),
       display: false,
       details: { goalId: goal.id, generation: leaseGeneration, seq }
     }, { triggerTurn: true });

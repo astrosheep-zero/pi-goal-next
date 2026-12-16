@@ -41,7 +41,7 @@ async function harness(t: any, reasons: string[], toolNames: string[] = []) {
     await beforeResponse?.(calls, options?.signal);
     if (options?.signal?.aborted) stopReason = "aborted";
     const message: any = {
-      role: "assistant", content: toolNames.length && calls === 1 ? toolNames.map((name, i) => ({ type: "toolCall", id: `tool-${i}`, name, arguments: name === "update_goal" ? { status: "complete" } : {} })) : [{ type: "text", text: `response-${calls}` }], api: model.api, provider: model.provider, model: model.id,
+      role: "assistant", content: toolNames.length && calls === 1 ? toolNames.map((name, i) => ({ type: "toolCall", id: `tool-${i}`, name, arguments: name === "update_goal" ? { status: "complete", evidence: [{ requirement: "finish the task", evidence: "verified current state", verdict: "proven" }] } : {} })) : [{ type: "text", text: `response-${calls}` }], api: model.api, provider: model.provider, model: model.id,
       usage: { input: calls * 10, output: calls, cacheRead: 0, cacheWrite: 0, totalTokens: calls * 11, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
       stopReason, timestamp: Date.now(),
     };
@@ -164,7 +164,7 @@ test("real Pi: budget crossing before completion tool permits completion; final 
   assert.equal(usage().length, 3); // tool-call assistant, its tool result, and the closing reply
   const result = h.session.sessionManager.getBranch().find((e: any) => e.message?.role === "toolResult") as any;
   assert.equal(result.message.isError, false);
-  assert.match(result.message.content[0].text, /Goal complete\. Tokens 11 total/);
+  assert.match(result.message.content[0].text, /Goal complete\. Tokens 11 \/ 10 budget/);
   await h.session.prompt("unrelated question");
   await h.settle();
   assert.equal(h.calls(), 3);

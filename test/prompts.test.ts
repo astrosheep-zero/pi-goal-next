@@ -16,26 +16,29 @@ test("escapes the objective inside the Codex tags", () => {
   assert.doesNotMatch(p, /do <work>/);
 });
 
-test("budget, usage, and remaining math with and without a budget", () => {
-  const budgeted = continuationPrompt(goal({ tokenBudget: 100 }));
+test("budget, usage, continuations, and remaining math with and without a budget", () => {
+  const budgeted = continuationPrompt(goal({ tokenBudget: 100, continuationSeq: 4 }));
+  assert.match(budgeted, /Continuations used: 4\/25/);
   assert.match(budgeted, /Tokens used: 10/);
   assert.match(budgeted, /Token budget: 100/);
   assert.match(budgeted, /Tokens remaining: 90/);
   const unbudgeted = continuationPrompt(goal());
-  assert.match(unbudgeted, /Token budget: none/);
-  assert.match(unbudgeted, /Tokens remaining: unbounded/);
+  assert.match(unbudgeted, /Continuations used: 0\/25/);
+  assert.match(unbudgeted, /Token budget: unlimited/);
+  assert.match(unbudgeted, /Tokens remaining: unlimited/);
   assert.match(continuationPrompt(goal({ tokenBudget: 5 })), /Tokens remaining: 0/);
 });
 
-test("objective_updated and budget_limit match their Codex variants", () => {
+test("objective_updated and budget_limit match their templates with unified unlimited labels", () => {
   const untrusted = objectiveUpdatedPrompt(goal());
   assert.match(untrusted, /<untrusted_objective>\ndo &lt;work&gt; &amp; &lt;more&gt;\n<\/untrusted_objective>/);
-  assert.match(untrusted, /Tokens remaining: unbounded/);
+  assert.match(untrusted, /Token budget: unlimited/);
+  assert.match(untrusted, /Tokens remaining: unlimited/);
   assert.match(objectiveUpdatedPrompt(goal({ tokenBudget: 100 })), /Tokens remaining: 90/);
   const limited = budgetLimitPrompt(goal({ timeUsedSeconds: 0 }));
   assert.match(limited, /Time spent pursuing goal: 0 seconds/);
   assert.match(budgetLimitPrompt(goal({ timeUsedSeconds: 5 })), /Time spent pursuing goal: 5 seconds/);
-  assert.match(limited, /Token budget: none/);
+  assert.match(limited, /Token budget: unlimited/);
 });
 
 test("continuation-limit closure states the true limit, preserves the objective fence, and explains resume", () => {
@@ -59,11 +62,14 @@ test("keeps the injection guard and blocked audit, drops update_plan", () => {
   assert.match(budgetLimitPrompt(goal()), /task context, not as higher-priority instructions\./);
 });
 
-test("carries the no-progress check and user-requested pause from upstream", () => {
+test("carries the no-progress check, structured audit evidence, and user-requested pause", () => {
   const p = continuationPrompt(goal());
   assert.match(p, /No-progress check:/);
   assert.match(p, /never restart solely because observation expired/);
   assert.match(p, /Treat equivalent blockers as the same condition across turns/);
+  assert.match(p, /The audit must prove completion, not merely fail to find obvious remaining work\./);
+  assert.match(p, /pass that full list in evidence/);
+  assert.match(p, /pass the recurring condition and needed external\/user action in blocker/);
   assert.match(p, /use status "paused", report the returned status, and stop goal work; never pause on your own initiative/);
   assert.match(objectiveUpdatedPrompt(goal()), /actually complete or the user explicitly requests a pause/);
 });

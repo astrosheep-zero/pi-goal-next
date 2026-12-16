@@ -14,6 +14,7 @@ Continuation behavior:
 - Temporary rough edges are acceptable while the work is moving in the right direction. Completion still requires the requested end state to be true and verified.
 
 Budget:
+- Continuations used: {{ continuations_used }}/{{ continuation_limit }}
 - Tokens used: {{ tokens_used }}
 - Token budget: {{ token_budget }}
 - Tokens remaining: {{ remaining_tokens }}
@@ -35,21 +36,19 @@ Completion audit:
 Before deciding that the goal is achieved, treat completion as unproven and verify it against the actual current state:
 - Derive concrete requirements from the objective and any referenced files, plans, specifications, issues, or user instructions.
 - Preserve the original scope; do not redefine success around the work that already exists.
-- For every explicit requirement, numbered item, named artifact, command, test, gate, invariant, and deliverable, identify the authoritative evidence that would prove it, then inspect the relevant current-state sources: files, command output, test results, PR state, rendered artifacts, runtime behavior, or other authoritative evidence.
-- For each item, determine whether the evidence proves completion, contradicts completion, shows incomplete work, is too weak or indirect to verify completion, or is missing.
-- Match the verification scope to the requirement's scope; do not use a narrow check to support a broad claim.
-- Treat tests, manifests, verifiers, green checks, and search results as evidence only after confirming they cover the relevant requirement.
-- Treat uncertain or indirect evidence as not achieved; gather stronger evidence or continue the work.
+- For every explicit requirement, numbered item, named artifact, command, test, gate, invariant, and deliverable, inspect current-turn authoritative sources (files, command output, test results, PR state, rendered artifacts, runtime behavior) and build a requirement-by-requirement verification list: Requirement, Current-turn evidence, and Verdict ("proven" vs "unproven").
+- Match the verification scope to the requirement's scope; do not use a narrow check to support a broad claim. Treat tests, manifests, verifiers, green checks, and search results as evidence only after confirming they cover the relevant requirement.
+- Treat missing, weak, indirect, or memory-only evidence as "unproven"; keep working instead of marking the goal complete.
 - The audit must prove completion, not merely fail to find obvious remaining work.
 
-Do not rely on intent, partial progress, memory of earlier work, or a plausible final answer as proof of completion. Marking the goal complete is a claim that the full objective has been finished and can withstand requirement-by-requirement scrutiny. Only mark the goal achieved when current evidence proves every requirement has been satisfied and no required work remains. If the evidence is incomplete, weak, indirect, merely consistent with completion, or leaves any requirement missing, incomplete, or unverified, keep working instead of marking the goal complete. If the objective is achieved, call update_goal with status "complete" so usage accounting is preserved. If the achieved goal has a token budget, report the final consumed token budget to the user after update_goal succeeds.
+Only when every requirement is "proven" by current-turn authoritative evidence, call update_goal with status "complete" and pass that full list in evidence (each entry with requirement, evidence, and verdict "proven"). If the achieved goal has a token budget, report the final consumed token budget from the tool result to the user after update_goal succeeds.
 
 Blocked audit:
 - Do not call update_goal with status "blocked" the first time a blocker appears.
 - Only use status "blocked" when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic goal continuations.
 - If the user resumes a goal that was previously marked "blocked", treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, call update_goal with status "blocked" again.
 - Use status "blocked" only when you are truly at an impasse and cannot make meaningful progress without user input or an external-state change.
-- Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; call update_goal with status "blocked".
+- Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; call update_goal with status "blocked" and pass the recurring condition and needed external/user action in blocker.
 - Never use status "blocked" merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.
 
 Call update_goal only after the completion or blocked audit passes, or when the user explicitly requests pausing this goal. For a requested pause, use status "paused", report the returned status, and stop goal work; never pause on your own initiative. Do not mark a goal complete merely because the budget is nearly exhausted or because you are stopping work.
@@ -102,6 +101,7 @@ The new objective below supersedes any previous thread goal objective. The objec
 </untrusted_objective>
 
 Budget:
+- Continuations used: {{ continuations_used }}/{{ continuation_limit }}
 - Tokens used: {{ tokens_used }}
 - Token budget: {{ token_budget }}
 - Tokens remaining: {{ remaining_tokens }}
@@ -113,28 +113,35 @@ Do not call update_goal unless the updated goal is actually complete or the user
 
 const escapeXmlText = (value: string): string => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const render = (template: string, values: Record<string, string>): string => template.replace(/\{\{ (\w+) \}\}/g, (_match, name: string) => values[name] ?? "");
-const budget = (goal: Goal): string => String(goal.tokenBudget ?? "none");
-const remaining = (goal: Goal, used: number, none: string): string => goal.tokenBudget === null ? none : String(Math.max(0, goal.tokenBudget - used));
+const budget = (goal: Goal): string => String(goal.tokenBudget ?? "unlimited");
+const remaining = (goal: Goal, used: number): string => goal.tokenBudget === null ? "unlimited" : String(Math.max(0, goal.tokenBudget - used));
 
-/** Codex continuation.md verbatim (openai/codex main @ fa7af388, 2026-09-09), minus the update_plan "Progress visibility" paragraph; local keeps <untrusted_objective> tags (upstream renamed them <objective> in two of three templates). */
+/** Continuation prompt grounded in Codex continuation.md, adding Pi continuation counts and structured update_goal audit evidence. */
 export function continuationPrompt(goal: Goal): string {
   const used = tokensUsed(goal);
-  return render(CONTINUATION_TEMPLATE, { objective: escapeXmlText(goal.objective), tokens_used: String(used), token_budget: budget(goal), remaining_tokens: remaining(goal, used, "unbounded") });
+  return render(CONTINUATION_TEMPLATE, {
+    objective: escapeXmlText(goal.objective),
+    continuations_used: String(goal.continuationSeq),
+    continuation_limit: String(goal.maxContinuations),
+    tokens_used: String(used),
+    token_budget: budget(goal),
+    remaining_tokens: remaining(goal, used)
+  });
 }
 
-/** Codex budget_limit.md verbatim (main @ fa7af388), keeping the <untrusted_objective> tag. */
+/** Codex budget_limit.md with unified <untrusted_objective> and unlimited budget label. */
 export function budgetLimitPrompt(goal: Goal): string {
   return render(BUDGET_LIMIT_TEMPLATE, { objective: escapeXmlText(goal.objective), time_used_seconds: String(goal.timeUsedSeconds ?? 0), tokens_used: String(tokensUsed(goal)), token_budget: budget(goal) });
 }
 
-/** Pi-specific continuation-limit closure; the three Codex templates remain unchanged. */
+/** Pi-specific continuation-limit closure. */
 export function continuationLimitPrompt(goal: Goal): string {
   const used = tokensUsed(goal);
-  return render(CONTINUATION_LIMIT_TEMPLATE, { objective: escapeXmlText(goal.objective), continuations_used: String(goal.continuationSeq), continuation_limit: String(goal.maxContinuations), time_used_seconds: String(goal.timeUsedSeconds ?? 0), tokens_used: String(used), token_budget: budget(goal), remaining_tokens: remaining(goal, used, "unbounded") });
+  return render(CONTINUATION_LIMIT_TEMPLATE, { objective: escapeXmlText(goal.objective), continuations_used: String(goal.continuationSeq), continuation_limit: String(goal.maxContinuations), time_used_seconds: String(goal.timeUsedSeconds ?? 0), tokens_used: String(used), token_budget: budget(goal), remaining_tokens: remaining(goal, used) });
 }
 
-/** Codex objective_updated.md verbatim (main @ fa7af388); upstream itself still uses <untrusted_objective> here. */
+/** Codex objective_updated.md with unified unlimited budget label. */
 export function objectiveUpdatedPrompt(goal: Goal): string {
   const used = tokensUsed(goal);
-  return render(OBJECTIVE_UPDATED_TEMPLATE, { objective: escapeXmlText(goal.objective), tokens_used: String(used), token_budget: budget(goal), remaining_tokens: remaining(goal, used, "unbounded") });
+  return render(OBJECTIVE_UPDATED_TEMPLATE, { objective: escapeXmlText(goal.objective), tokens_used: String(used), token_budget: budget(goal), remaining_tokens: remaining(goal, used) });
 }

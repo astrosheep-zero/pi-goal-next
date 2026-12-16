@@ -65,6 +65,9 @@ test("status text is a single state glyph", () => {
 test("status line clears when the goal completes", async () => {
   const h = await setup();
   assert.ok(h.ctx.ui.statuses.has("pi-goal-next"));
-  await h.registrations.tools.find(t => t.name === "update_goal")!.execute("upd", { status: "complete" });
+  await h.registrations.tools.find(t => t.name === "update_goal")!.execute("upd", {
+    status: "complete",
+    evidence: [{ requirement: "finish", evidence: "verified", verdict: "proven" }]
+  });
   assert.equal(h.ctx.ui.statuses.has("pi-goal-next"), false);
 });
